@@ -53,7 +53,7 @@ status)
 	*) d="disabled" ;;
 	esac
 	echo "state: $s ($d)"
-	echo "running: $(uname -r) $(grep -o 'px2boot=[^ ]*\|px2lab=[^ ]*' /proc/cmdline || echo mainline-boot.scr)"
+	echo "running: $(uname -r) $(uname -v) $(grep -o 'px2boot=[^ ]*\|px2lab=[^ ]*' /proc/cmdline || echo mainline-boot.scr)"
 	;;
 *)
 	echo "usage: px2boot enable | disable | status | confirm" >&2

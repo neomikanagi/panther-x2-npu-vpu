@@ -16,6 +16,8 @@ REPO=${PX2_REPO:-neomikanagi/panther-x2-npu-vpu}
 STATE=/var/lib/px2-npu-vpu
 SHARE=/usr/share/px2-npu-vpu
 OPT=/opt/px2-npu-vpu
+CAND_MODS=$OPT/cand-modules
+CAND_UNIT=px2cand-modules.service
 
 log() { echo "== $*"; }
 die() { echo "px2-npu-vpu: $*" >&2; exit 1; }
@@ -118,21 +120,31 @@ install_python() { # rknn-toolkit-lite2 ships cp312 wheels only; Debian 13 has 3
 }
 
 install_payload() { # payload.tar.gz
-	local p=$1 kver top
+	local p=$1 kver mods top
 	# Only these top-level trees. On merged-/usr systems /lib, /bin, /sbin are
 	# symlinks into /usr; a payload entry under them would let tar replace the
 	# symlink with a directory and take the dynamic linker away.
 	for top in $(tar -tzf "$p" | cut -d/ -f1 | sort -u); do
 		case $top in boot | etc | opt | usr) ;; *) die "payload has unexpected top-level entry '$top'" ;; esac
 	done
+	kver=$(tar -xzOf "$p" usr/share/px2-npu-vpu/manifest.env | sed -n 's/^KERNEL=//p')
+	case $kver in [0-9]*-rk35xx-ophub) ;; *) die "payload names no kernel" ;; esac
 	tar -tzf "$p" | grep -v '/$' | sed 's|^|/|' > /tmp/px2-files.$$
+	# ophub rebuilds kernels under the same version, so this directory may hold
+	# another build's modules. Replace it as a whole; mixing the two can crash.
+	mods=/usr/lib/modules/$kver
+	rm -rf "$mods.old"
+	[ ! -d "$mods" ] || mv "$mods" "$mods.old"
 	# --no-overwrite-dir: never touch the mode/owner of existing directories (/, /boot, /etc ...);
 	# --keep-directory-symlink: never replace a symlink to a directory.
-	tar -C / --no-overwrite-dir --keep-directory-symlink --no-same-owner -xzf "$p"
+	if ! tar -C / --no-overwrite-dir --keep-directory-symlink --no-same-owner -xzf "$p"; then
+		rm -rf "$mods"
+		[ ! -d "$mods.old" ] || mv "$mods.old" "$mods"
+		die "unpacking failed"
+	fi
+	rm -rf "$mods.old"
 	mkdir -p $SHARE
 	mv /tmp/px2-files.$$ $SHARE/files.txt
-	. $SHARE/manifest.env
-	kver=$KERNEL
 	depmod -a "$kver"
 	ldconfig
 	set_overlay
@@ -178,7 +190,7 @@ cmd_install() {
 cmd_status() {
 	if [ -f $SHARE/manifest.env ]; then
 		. $SHARE/manifest.env
-		echo "installed: $TAG ($KERNEL, MPP $MPP_TAG)"
+		echo "installed: $TAG ($KERNEL${KERNEL_BUILD:+ $KERNEL_BUILD}, MPP $MPP_TAG)"
 	else
 		echo "installed: nothing"
 	fi
@@ -189,32 +201,69 @@ cmd_status() {
 }
 
 cmd_try() { # tag: boot it once from /boot/px2lab/cand, promote on PASS
-	local tag=${1:-newest} dir=$STATE/cand file kver
+	local tag=${1:-newest} dir=$STATE/cand file kver kbuild
 	check_box
-	rm -rf "$dir" /boot/px2lab/cand
+	rm -rf "$dir" "$CAND_MODS" /boot/px2lab/cand
 	log "downloading release $tag"
 	file=$(fetch_release "$tag" "$dir")
-	mkdir -p /boot/px2lab/cand "$dir/x"
-	tar -C "$dir/x" -xzf "$file" boot/bsp usr/share/px2-npu-vpu/manifest.env
-	kver=$(. "$dir/x/usr/share/px2-npu-vpu/manifest.env" && echo "$KERNEL")
+	mkdir -p /boot/px2lab/cand "$dir/x" "$CAND_MODS/usr/lib/modules"
+	tar -C "$dir/x" -xzf "$file" boot/bsp usr/share/px2-npu-vpu/manifest.env usr/local/sbin/px2-npu-vpu
+	kbuild=
+	eval "$(. "$dir/x/usr/share/px2-npu-vpu/manifest.env" && printf 'tag=%q kver=%q kbuild=%q' "$TAG" "$KERNEL" "${KERNEL_BUILD:-}")"
 	cp "$dir/x/boot/bsp/Image" "$dir/x/boot/bsp/uInitrd" "$dir/x/boot/bsp/rk3566-panther-x2.dtb" /boot/px2lab/cand/
-	tar -C / --no-overwrite-dir --keep-directory-symlink --no-same-owner -xzf "$file" "usr/lib/modules/$kver" boot/px2lab/trial-cand.scr
-	depmod -a "$kver"
+	mv "$dir/x/usr/local/sbin/px2-npu-vpu" "$dir/installer"
 	rm -rf "$dir/x"
+	tar -C / --no-overwrite-dir --keep-directory-symlink --no-same-owner -xzf "$file" boot/px2lab/trial-cand.scr
+	# The candidate may be a rebuild with the same version as the kernel in use,
+	# so its modules must not go to /usr/lib/modules yet. The trial boot mounts
+	# them there; any other boot, whatever happened in the trial, sees the old ones.
+	tar -C "$CAND_MODS" --no-same-owner -xzf "$file" "usr/lib/modules/$kver"
+	ln -s usr/lib "$CAND_MODS/lib"
+	depmod -b "$CAND_MODS" "$kver"
+	mkdir -p "/usr/lib/modules/$kver"
+	cat > "/etc/systemd/system/$CAND_UNIT" <<EOF
+[Unit]
+Description=Modules of the px2-npu-vpu candidate kernel (trial boot only)
+DefaultDependencies=no
+ConditionKernelCommandLine=px2lab=cand
+Before=systemd-modules-load.service systemd-udevd.service systemd-udev-trigger.service sysinit.target px2lab-guard.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mount --bind $CAND_MODS/usr/lib/modules/$kver /usr/lib/modules/$kver
+
+[Install]
+WantedBy=sysinit.target
+EOF
+	systemctl daemon-reload
+	systemctl enable -q "$CAND_UNIT"
 	cat > "$dir/check" <<EOF
 #!/bin/bash
 # Runs inside the candidate trial boot (px2lab-guard). PASS -> install it for good.
-if [ "\$(uname -r)" = "$kver" ] && $OPT/bin/accept; then
-	/usr/local/sbin/px2-npu-vpu install --file "$file" && echo "$tag PASS, promoted \$(date -Is)" > $STATE/last-try
-else
-	echo "$tag FAIL \$(date -Is)" > $STATE/last-try
+mods=/usr/lib/modules/$kver
+why=
+if [ "\$(uname -r)" != "$kver" ]; then why="kernel is \$(uname -r)"
+elif [ -n "$kbuild" ] && [ "\$(uname -v)" != "$kbuild" ]; then why="kernel is \$(uname -v)"
+elif ! mountpoint -q "\$mods"; then why="candidate modules not mounted"
+elif ! $OPT/bin/accept; then why="accept failed"
 fi
-rm -rf /boot/px2lab/cand
+# Lazy: udevd keeps the module index open.
+while mountpoint -q "\$mods"; do umount -l "\$mods" || break; done
+if [ -z "\$why" ] && ! bash "$dir/installer" install --file "$file"; then why="install failed"; fi
+if [ -z "\$why" ]; then
+	echo "$tag PASS, promoted \$(date -Is)" > $STATE/last-try
+else
+	echo "$tag FAIL (\$why) \$(date -Is)" > $STATE/last-try
+	rmdir "\$mods" 2>/dev/null
+fi
+systemctl disable -q $CAND_UNIT
+rm -rf /etc/systemd/system/$CAND_UNIT $CAND_MODS /boot/px2lab/cand
 EOF
 	chmod 755 "$dir/check"
 	sync
 	px2lab arm cand
-	log "armed: next boot tries $tag once ($kver) and promotes it only if accept passes. Reboot when ready."
+	log "armed: next boot tries $tag once ($kver${kbuild:+ $kbuild}) and promotes it only if accept passes. Reboot when ready."
 }
 
 cmd_update() {
@@ -233,10 +282,11 @@ cmd_uninstall() {
 	local dev
 	dev=$(emmc_dev)
 	px2boot disable 2>/dev/null || true
-	systemctl disable -q px2lab-guard.service px2boot-confirm.service 2>/dev/null || true
+	systemctl disable -q px2lab-guard.service px2boot-confirm.service $CAND_UNIT 2>/dev/null || true
 	if [ -f $SHARE/files.txt ]; then
 		xargs -d '\n' rm -f < $SHARE/files.txt
 	fi
+	rm -f /etc/systemd/system/$CAND_UNIT
 	rm -rf /boot/bsp /boot/px2lab /boot/boot.scr.uimg /boot/overlay-user/px2-ramoops.dtbo \
 		$OPT $STATE $SHARE /usr/lib/librknnrt.so /usr/include/rknn_api.h
 	[ -f /boot/armbianEnv.txt ] && sed -i 's/^\(user_overlays=.*\)px2-ramoops/\1/; s/^\(user_overlays=\) *$/\1/' /boot/armbianEnv.txt

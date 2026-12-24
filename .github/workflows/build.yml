@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_version:
-        description: ophub kernel_rk35xx version, e.g. 6.1.174 (empty = versions.env)
+        description: ophub kernel_rk35xx version, e.g. 6.1.174 (empty = newest)
         default: ''
       release:
         description: publish the result
@@ -38,14 +38,16 @@ jobs:
           apt-get update -q
           apt-get install -y -q --no-install-recommends ca-certificates curl git build-essential cmake \
             device-tree-compiler u-boot-tools ffmpeg libjpeg-turbo-progs python3 kmod
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build payload
         id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           bash build/build.sh "${{ inputs.kernel_version }}"
           echo "tag=$(cat dist/TAG)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -56,7 +58,7 @@ jobs:
     if: inputs.release == 'prerelease' || inputs.release == 'release'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
@@ -69,6 +71,7 @@ jobs:
           pre=; [ "$KIND" = prerelease ] && pre=--prerelease
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file dist/NOTES.md --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "$TAG" --notes-file dist/NOTES.md $pre

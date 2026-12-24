@@ -1,21 +1,18 @@
 #!/bin/bash
 # Build the release payload on arm64 Debian 13 (CI: ubuntu-24.04-arm + debian:trixie).
-#   build/build.sh [kernel_version]
+#   build/build.sh [kernel_version]     (default: ophub's newest $KERNEL_LINE.x)
 # Needs: curl git build-essential cmake device-tree-compiler u-boot-tools ffmpeg
 #        libjpeg-turbo-progs python3
-# Output: dist/px2-npu-vpu-<kernel>-r<rev>.tar.gz, SHA256SUMS, NOTES.md, TAG
+# Output: dist/px2-npu-vpu-<tag without k>.tar.gz, SHA256SUMS, NOTES.md, TAG
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
 . ./versions.env
-kv=${1:-$KERNEL_VERSION}
-if [ "$kv" != "$KERNEL_VERSION" ]; then
-	# Not the pinned kernel: take the digest GitHub publishes for ophub's asset.
-	KERNEL_SHA256=$(curl -fsSL https://api.github.com/repos/ophub/kernel/releases/tags/kernel_rk35xx |
-		python3 -c 'import json,sys; v=sys.argv[1]; a=[x for x in json.load(sys.stdin)["assets"] if x["name"]==v+".tar.gz"]; print(a[0]["digest"].split(":")[1])' "$kv")
-fi
+upstream=$(python3 build/upstream.py "$@")
+eval "$upstream" # KERNEL_VERSION KERNEL_SHA256 TAG NEW
+kv=$KERNEL_VERSION
 kver=$kv-rk35xx-ophub
-tag=k$kv
+tag=$TAG
 work=$top/work
 root=$work/root
 dist=$top/dist
@@ -26,14 +23,19 @@ fetch() { # url sha out
 	curl -fsSL --retry 3 -o "$3" "$1"
 	echo "$2  $3" | sha256sum -c --quiet -
 }
+# ophub packs members sometimes as "name", sometimes as "./name".
+pull() { tar -C "$work" -xzf "$1" --wildcards --no-anchored "${@:2}"; } # tarball name...
 
-echo "== kernel $kver"
+echo "== $tag: kernel $kver"
 fetch "https://github.com/ophub/kernel/releases/download/kernel_rk35xx/$kv.tar.gz" "$KERNEL_SHA256" "$work/kernel.tar.gz"
 tar -C "$work" -xzf "$work/kernel.tar.gz"
 (cd "$work/$kv" && sha256sum -c --quiet sha256sums)
 mkdir -p "$root/boot/bsp" "$root/boot/px2lab" "$root/boot/overlay-user" "$root/usr/lib/modules"
-tar -C "$work" -xzf "$work/$kv/boot-$kver.tar.gz" "vmlinuz-$kver" "uInitrd-$kver"
-tar -C "$work" -xzf "$work/$kv/dtb-rockchip-$kver.tar.gz" rk3566-panther-x2.dtb
+pull "$work/$kv/boot-$kver.tar.gz" "vmlinuz-$kver" "uInitrd-$kver"
+pull "$work/$kv/dtb-rockchip-$kver.tar.gz" rk3566-panther-x2.dtb
+# What `uname -v` prints: the only thing that tells two builds of a version apart.
+kbuild=$(strings -n 20 "$work/vmlinuz-$kver" | sed -n 's/^Linux version .*\(#[0-9][0-9]* SMP.*\)$/\1/p' | tail -1)
+[ -n "$kbuild" ] || { echo "no build string in vmlinuz-$kver" >&2; exit 1; }
 install -m 644 "$work/vmlinuz-$kver" "$root/boot/bsp/Image"
 install -m 644 "$work/uInitrd-$kver" "$root/boot/bsp/uInitrd"
 install -m 644 "$work/rk3566-panther-x2.dtb" "$root/boot/px2lab/rk3566-panther-x2.stock.dtb"
@@ -107,6 +109,7 @@ cat > "$root/usr/share/px2-npu-vpu/manifest.env" <<EOF
 TAG=$tag
 KERNEL=$kver
 KERNEL_SHA256=$KERNEL_SHA256
+KERNEL_BUILD="$kbuild"
 MPP_TAG=$MPP_TAG
 MPP_COMMIT=$mpp_commit
 RKNN_COMMIT=$RKNN_COMMIT
@@ -115,18 +118,25 @@ BUILT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
 echo "== pack"
-name=px2-npu-vpu-$kv.tar.gz
+name=px2-npu-vpu-${tag#k}.tar.gz
 repo=${GITHUB_REPOSITORY:-neomikanagi/panther-x2-npu-vpu}
 tar -C "$root" --owner=0 --group=0 --numeric-owner -czf "$dist/$name" boot etc opt usr
 (cd "$dist" && sha256sum "$name" > SHA256SUMS)
 echo "$tag" > "$dist/TAG"
 cat > "$dist/NOTES.md" <<EOF
-ophub \`$kver\` + NPU/VPU/RGA/USB device tree for the Panther X2, MPP $MPP_TAG.
+ophub \`$kver\` (\`$kbuild\`) + NPU/VPU/RGA/USB device tree for the Panther X2, MPP $MPP_TAG.
 
 Install on a box running ophub Armbian (6.18 image) or DietPi converted from it:
 
 \`\`\`bash
 curl -fsSL https://raw.githubusercontent.com/$repo/main/install.sh | sudo bash -s -- install --tag $tag
+\`\`\`
+
+Already running an earlier release: boot this one once, keep it only if the
+hardware test passes. A prerelease has not been on hardware yet; use this.
+
+\`\`\`bash
+curl -fsSL https://raw.githubusercontent.com/$repo/main/install.sh | sudo bash -s -- try $tag
 \`\`\`
 
 Kernel package SHA-256: \`$KERNEL_SHA256\`. The NPU runtime (librknnrt) is not
